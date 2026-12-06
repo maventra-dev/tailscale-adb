@@ -1,0 +1,7 @@
+id=tailscale_adb
+name=Tailscale ADB Guard
+version=v1.2.0
+versionCode=120
+author=maventra-dev
+description=Enables Wireless ADB on boot restricted strictly to Tailscale VPN (100.64.0.0/10 & fd7a:115c:a1e0::/48 over tun+/tailscale+). Zero battery drain, includes bilingual WebUI.
+updateJson=https://raw.githubusercontent.com/maventra-dev/tailscale-adb/main/update.json

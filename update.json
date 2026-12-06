@@ -1,0 +1,6 @@
+{
+  "version": "v1.2.0",
+  "versionCode": 120,
+  "zipUrl": "https://github.com/maventra-dev/tailscale-adb/releases/download/v1.2.0/tailscale-adb-v1.2.0.zip",
+  "changelog": "https://raw.githubusercontent.com/maventra-dev/tailscale-adb/main/CHANGELOG.md"
+}
