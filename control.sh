@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Tailscale ADB Guard — atomic firewall & adbd controller
+# Tailscale ADB Guard — atomic firewall & adbd controller (zero mDNS / zero MulticastLock drain)
 PATH=/system/bin:/system/xbin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:$PATH
 export PATH
 
@@ -8,6 +8,7 @@ mkdir -p "$BASE" || exit 1
 chmod 700 "$BASE"
 CFG="$BASE/config.conf"
 APPLIED_PORT_FILE="$BASE/applied.port"
+APPLIED_EPHEMERAL_FILE="$BASE/applied.ephemeral"
 
 if [ ! -f "$CFG" ]; then
   umask 077
@@ -52,6 +53,10 @@ is_listening() {
   netstat -tln 2>/dev/null | grep -Eq "[:.]${p}[[:space:]]"
 }
 
+get_adbd_ports() {
+  ss -tlnp 2>/dev/null | awk '/"adbd"/ { n = split($4, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }' | sort -u
+}
+
 get_ts_ipv4() {
   ip -4 -o addr show 2>/dev/null | awk '
     $2 ~ /^(tun|tailscale)/ && $4 ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ {
@@ -71,6 +76,42 @@ remove_port_jumps() {
   [ -n "$target_port" ] || return 0
   while ipt4 -D INPUT -p tcp --dport "$target_port" -j TS_ADB 2>/dev/null; do :; done
   while ipt6 -D INPUT -p tcp --dport "$target_port" -j TS_ADB6 2>/dev/null; do :; done
+}
+
+clean_ephemeral_drops() {
+  if [ -f "$APPLIED_EPHEMERAL_FILE" ]; then
+    for ep in $(cat "$APPLIED_EPHEMERAL_FILE" 2>/dev/null); do
+      case "$ep" in ''|*[!0-9]*) continue ;; esac
+      while ipt4 -D INPUT -p tcp --dport "$ep" -j DROP 2>/dev/null; do :; done
+      while ipt6 -D INPUT -p tcp --dport "$ep" -j DROP 2>/dev/null; do :; done
+    done
+    rm -f "$APPLIED_EPHEMERAL_FILE"
+  fi
+}
+
+protect_ephemeral_ports() {
+  main_port=$1
+  clean_ephemeral_drops
+  new_eps=""
+  for ep in $(get_adbd_ports); do
+    [ "$ep" = "$main_port" ] && continue
+    while ipt4 -D INPUT -p tcp --dport "$ep" -j DROP 2>/dev/null; do :; done
+    while ipt6 -D INPUT -p tcp --dport "$ep" -j DROP 2>/dev/null; do :; done
+    ipt4 -I INPUT 1 -p tcp --dport "$ep" -j DROP 2>/dev/null
+    ipt6 -I INPUT 1 -p tcp --dport "$ep" -j DROP 2>/dev/null
+    new_eps="$new_eps $ep"
+  done
+  [ -n "$new_eps" ] && printf '%s\n' $new_eps > "$APPLIED_EPHEMERAL_FILE"
+}
+
+wait_adbd_and_lock_ephemeral() {
+  p=$1
+  i=0
+  while [ "$i" -lt 16 ] && ! is_listening "$p"; do
+    sleep 0.25 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  protect_ephemeral_ports "$p"
 }
 
 clean_legacy() {
@@ -110,6 +151,7 @@ apply_firewall() {
 }
 
 teardown_firewall() {
+  clean_ephemeral_drops
   if [ -f "$APPLIED_PORT_FILE" ]; then
     old_p=$(cat "$APPLIED_PORT_FILE" 2>/dev/null)
     remove_port_jumps "$old_p"
@@ -122,23 +164,39 @@ teardown_firewall() {
   rm -f "$APPLIED_PORT_FILE"
 }
 
+start_adbd_nomdns() {
+  p=$1
+  want_addrs="tcp:0,tcp:$p"
+  cur_prop=$(getprop service.adb.tcp.port)
+  cur_addrs=$(getprop service.adb.listen_addrs)
+  if [ "$cur_prop" != "$p" ] || [ "$cur_addrs" != "$want_addrs" ] || ! is_listening "$p"; then
+    # Prepending tcp:0 sets adbd's internal mDNS port to 0, preventing system_server
+    # (AdbdServicesManager) from registering _adb._tcp on wlan0 and holding AdbMulticastLock-comm 24/7.
+    setprop service.adb.listen_addrs "$want_addrs"
+    setprop service.adb.tcp.port "$p"
+    stop adbd
+    start adbd
+  fi
+  wait_adbd_and_lock_ephemeral "$p"
+}
+
+stop_adbd_tcp() {
+  setprop service.adb.listen_addrs ""
+  setprop service.adb.tcp.port -1
+  stop adbd
+  start adbd
+}
+
 load_cfg
 
 case "$1" in
   apply)
     if [ "$ENABLED" = "1" ]; then
       apply_firewall "$PORT" "$ALLOW_LOOPBACK"
-      cur_prop=$(getprop service.adb.tcp.port)
-      if [ "$cur_prop" != "$PORT" ] || ! is_listening "$PORT"; then
-        setprop service.adb.tcp.port "$PORT"
-        stop adbd
-        start adbd
-      fi
+      start_adbd_nomdns "$PORT"
       echo "applied port=$PORT"
     else
-      setprop service.adb.tcp.port -1
-      stop adbd
-      start adbd
+      stop_adbd_tcp
       teardown_firewall
       echo "disabled"
     fi
@@ -146,15 +204,15 @@ case "$1" in
   restart-adbd)
     [ "$ENABLED" = "1" ] || fail "Enable Tailscale ADB first."
     apply_firewall "$PORT" "$ALLOW_LOOPBACK"
+    setprop service.adb.listen_addrs "tcp:0,tcp:$PORT"
     setprop service.adb.tcp.port "$PORT"
     stop adbd
     start adbd
+    wait_adbd_and_lock_ephemeral "$PORT"
     echo "restarted port=$PORT"
     ;;
   disable-adb)
-    setprop service.adb.tcp.port -1
-    stop adbd
-    start adbd
+    stop_adbd_tcp
     teardown_firewall
     echo "disabled"
     ;;
@@ -173,16 +231,9 @@ case "$1" in
     ALLOW_LOOPBACK=$new_lb
     if [ "$ENABLED" = "1" ]; then
       apply_firewall "$PORT" "$ALLOW_LOOPBACK"
-      cur_prop=$(getprop service.adb.tcp.port)
-      if [ "$cur_prop" != "$PORT" ] || ! is_listening "$PORT"; then
-        setprop service.adb.tcp.port "$PORT"
-        stop adbd
-        start adbd
-      fi
+      start_adbd_nomdns "$PORT"
     else
-      setprop service.adb.tcp.port -1
-      stop adbd
-      start adbd
+      stop_adbd_tcp
       teardown_firewall
     fi
     echo "saved"
@@ -210,7 +261,7 @@ case "$1" in
     ts6=$(get_ts_ipv6)
     echo "Enabled       : $ENABLED"
     echo "TCP Port      : $PORT"
-    if is_listening "$PORT"; then echo "ADBD Status   : Listening"; else echo "ADBD Status   : Stopped"; fi
+    if is_listening "$PORT"; then echo "ADBD Status   : Listening (mDNS/MulticastLock suppressed)"; else echo "ADBD Status   : Stopped"; fi
     if [ -n "$ts4" ]; then
       echo "Tailscale IPv4: $ts4"
       echo "Connect Cmd   : adb connect $ts4:$PORT"
